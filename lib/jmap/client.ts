@@ -6,6 +6,7 @@ import { attachSearchSnippets, filterHasSnippetTerms, snippetFilterFor, type Sea
 import { batched, itemsPerRequest } from "./request-limits";
 import { keywordPointer } from "./patch-pointer";
 import { FirstTouchGate } from "./first-touch-gate";
+import { RequestQueue, parallelRequestBudget, requestLane } from "./request-queue";
 import { debug } from "@/lib/debug";
 import { isMailboxTagFile } from "@/lib/mailbox-tags";
 import { normalizeCalendarEventLike } from "@/lib/calendar-event-normalization";
@@ -1063,6 +1064,7 @@ export class JMAPClient implements IJMAPClient {
   // Serialises the first calendar/contacts request per account so Stalwart's
   // lazy default-calendar/address-book creation can't run twice (#907).
   private firstTouchGate = new FirstTouchGate();
+  private requestQueue = new RequestQueue(() => parallelRequestBudget(this.getMaxConcurrentRequests()));
 
   constructor(serverUrl: string, username: string, password: string) {
     this.serverUrl = serverUrl.replace(/\/$/, '');
@@ -1580,13 +1582,15 @@ export class JMAPClient implements IJMAPClient {
     const apiUrl = this.apiUrl;
     for (let attempt = 0; ; attempt++) {
       const response = await this.firstTouchGate.run(methodCalls, () =>
-        this.authenticatedFetch(apiUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body,
-        }),
+        this.requestQueue.run(requestLane(methodCalls), () =>
+          this.authenticatedFetch(apiUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body,
+          }),
+        ),
       );
 
       const responseText = await response.text();
@@ -1598,6 +1602,7 @@ export class JMAPClient implements IJMAPClient {
         // tabs - so the ceiling is reached in ordinary use. The refusal comes
         // before any method runs, so back off briefly and replay instead of
         // failing a refresh outright (which used to blank the folder tree, #780).
+        // The queue above keeps one tab under the ceiling; this covers the rest.
         if (attempt < CONCURRENT_REQUEST_RETRY_DELAYS_MS.length && isConcurrentRequestRefusal(response.status, responseText)) {
           const base = CONCURRENT_REQUEST_RETRY_DELAYS_MS[attempt];
           await new Promise(r => setTimeout(r, base + Math.random() * base));
@@ -5225,6 +5230,12 @@ export class JMAPClient implements IJMAPClient {
   getMaxObjectsInGet(): number {
     const coreCapability = this.capabilities["urn:ietf:params:jmap:core"] as { maxObjectsInGet?: number } | undefined;
     return coreCapability?.maxObjectsInGet || 500;
+  }
+
+  /** How many requests the server lets this user have in flight, if it says. */
+  private getMaxConcurrentRequests(): number | undefined {
+    const coreCapability = this.capabilities["urn:ietf:params:jmap:core"] as { maxConcurrentRequests?: number } | undefined;
+    return coreCapability?.maxConcurrentRequests;
   }
 
   getMaxObjectsInSet(): number {
@@ -8936,11 +8947,13 @@ export class JMAPClient implements IJMAPClient {
     const responses: JMAPMethodResponse[] = [];
     for (const group of batched(methodCalls, this.getMaxCallsInRequest())) {
       const response = await this.firstTouchGate.run(group, () =>
-        this.authenticatedFetch(this.apiUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ using, methodCalls: group }),
-        }),
+        this.requestQueue.run('background', () =>
+          this.authenticatedFetch(this.apiUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ using, methodCalls: group }),
+          }),
+        ),
       );
       if (!response.ok) continue;
       const data = await response.json();
